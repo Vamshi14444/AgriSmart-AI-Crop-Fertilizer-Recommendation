@@ -1,4 +1,4 @@
-<WritingBlock id="62418" variant="standard">fastapi
+fastapi
 uvicorn
 streamlit>=1.40.0
 scikit-learn>=1.5.0
@@ -10,4 +10,4 @@ joblib>=1.4.0
 pytest>=8.0.0
 seaborn>=0.13.0
 openpyxl>=3.1.0
-reportlab>=5.0.0</WritingBlock>
+reportlab>=5.0.0
