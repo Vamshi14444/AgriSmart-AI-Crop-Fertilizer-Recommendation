@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
 # ---------------------------------------------------------------------------
@@ -69,6 +70,34 @@ from src.sustainability import get_all_tips, get_checklist, get_sdg_relevance
 
 DATASETS_DIR = ROOT / "datasets"
 MODELS_DIR = ROOT / "models"
+
+# Live FastAPI backend deployed on Vercel.
+API_URL = "https://agri-smart-ai-crop-fertilizer-recom.vercel.app"
+
+def call_agrismart_api(endpoint: str, payload: dict | None = None) -> dict | None:
+    """Call the AgriSmart FastAPI backend and show useful errors in Streamlit."""
+    try:
+        response = requests.post(
+            f"{API_URL}{endpoint}",
+            json=payload,
+            timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            st.error("The prediction service returned an unexpected response.")
+            return None
+        return data
+    except requests.Timeout:
+        st.error("The AgriSmart backend timed out. Please try again.")
+    except requests.HTTPError as exc:
+        detail = exc.response.text[:1000] if exc.response is not None else str(exc)
+        st.error(f"Backend returned an HTTP error: {detail}")
+    except requests.RequestException as exc:
+        st.error(f"Could not connect to the AgriSmart backend: {exc}")
+    except ValueError:
+        st.error("The backend returned invalid JSON.")
+    return None
 
 # ---------------------------------------------------------------------------
 # Page Configuration
@@ -732,231 +761,81 @@ def page_crop_recommendation() -> None:
     render_hero(
         badge="🌱 INFERENCE ENGINE",
         title="Crop Suitability Advisor",
-        subtitle="Simulate soil chemistry and climatic readings to generate multiclass crop recommendations backed by ensemble machine learning models."
+        subtitle="Enter soil chemistry and climate readings to receive a crop recommendation from the live AgriSmart AI model."
     )
 
-    crop_pipe, crop_meta = _get_crop_model()
-    fert_pipe, fert_meta = _get_fert_model()
+    st.markdown(
+        "<p style='font-size:0.82rem;font-weight:700;text-transform:uppercase;"
+        "letter-spacing:0.06em;color:#94a3b8;margin-bottom:0.4rem;'>"
+        "⚡ Quick Test Presets</p>",
+        unsafe_allow_html=True,
+    )
+    presets = st.session_state.get("crop_presets", {})
+    if presets:
+        preset_names = list(presets.keys())
+        selected_preset = st.selectbox(
+            "Load a sample scenario", preset_names, key="api_crop_preset"
+        )
+        current = presets[selected_preset]
+    else:
+        current = {
+            "N": 90, "P": 42, "K": 43, "ph": 6.5,
+            "temperature": 25, "humidity": 80, "rainfall": 200,
+        }
 
-    if crop_pipe is None:
-        render_notice("Crop classification model not found. Please execute <code>python scripts/train_crop_model.py</code> first.", "warning")
-        return
-
-    # Presets
-    st.markdown("<p style='font-size:0.82rem; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; margin-bottom:0.4rem;'>⚡ Quick Test Presets (Load Real Scenarios)</p>", unsafe_allow_html=True)
-    p_cols = st.columns(5)
-    presets = st.session_state["crop_presets"]
-
-    if "preset_values" not in st.session_state:
-        st.session_state["preset_values"] = presets["Rice (Wet Tropics)"]
-
-    for idx, (name, values) in enumerate(presets.items()):
-        with p_cols[idx]:
-            st.markdown('<div class="preset-btn">', unsafe_allow_html=True)
-            if st.button(name, key=f"btn_p_{idx}"):
-                st.session_state["preset_values"] = values
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
-
-    cur = st.session_state["preset_values"]
-
-    # Input Form
-    with st.form("crop_input_form"):
+    with st.form("crop_api_input_form"):
         col_chem, col_env = st.columns(2)
-
         with col_chem:
-            st.markdown("<b>🧪 Soil Chemical Profile</b>", unsafe_allow_html=True)
-            c_n, c_p = st.columns(2)
-            with c_n:
-                N = st.number_input("Nitrogen (N) [kg/ha]", min_value=0.0, max_value=300.0, value=float(cur["N"]), step=1.0)
-                ph = st.number_input("Soil pH [0-14]", min_value=3.0, max_value=11.0, value=float(cur["ph"]), step=0.1)
-            with c_p:
-                P = st.number_input("Phosphorus (P) [kg/ha]", min_value=0.0, max_value=250.0, value=float(cur["P"]), step=1.0)
-                K = st.number_input("Potassium (K) [kg/ha]", min_value=0.0, max_value=300.0, value=float(cur["K"]), step=1.0)
-
+            st.markdown("**🧪 Soil Chemical Profile**")
+            N = st.number_input("Nitrogen (N) [kg/ha]", 0.0, 300.0, float(current.get("N", 90)), 1.0)
+            P = st.number_input("Phosphorus (P) [kg/ha]", 0.0, 250.0, float(current.get("P", 42)), 1.0)
+            K = st.number_input("Potassium (K) [kg/ha]", 0.0, 300.0, float(current.get("K", 43)), 1.0)
+            ph = st.number_input("Soil pH", 3.0, 11.0, float(current.get("ph", 6.5)), 0.1)
         with col_env:
-            st.markdown("<b>⛅ Climatic & Environmental Factors</b>", unsafe_allow_html=True)
-            c_t, c_h = st.columns(2)
-            with c_t:
-                temperature = st.number_input("Temperature [°C]", min_value=-5.0, max_value=55.0, value=float(cur["temperature"]), step=0.5)
-            with c_h:
-                humidity = st.number_input("Relative Humidity [%]", min_value=10.0, max_value=100.0, value=float(cur["humidity"]), step=1.0)
-
-            rainfall = st.slider("Seasonal Rainfall [mm]", min_value=10.0, max_value=3000.0, value=float(cur["rainfall"]), step=10.0)
-
-        reg_col, btn_col = st.columns([1.5, 1])
-        with reg_col:
-            region = st.text_input("Farm / Regional Identifier (Optional)", placeholder="e.g. Plot 4B, Punjab Basin")
-        with btn_col:
-            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            submitted = st.form_submit_button("🔍 Compute Optimal Crop Recommendation")
-
-    if not submitted and st.session_state.get("last_crop_prediction") is None:
-        return
+            st.markdown("**⛅ Climate & Environmental Factors**")
+            temperature = st.number_input("Temperature [°C]", -5.0, 55.0, float(current.get("temperature", 25)), 0.5)
+            humidity = st.number_input("Relative Humidity [%]", 10.0, 100.0, float(current.get("humidity", 80)), 1.0)
+            rainfall = st.number_input("Seasonal Rainfall [mm]", 10.0, 3000.0, float(current.get("rainfall", 200)), 10.0)
+        submitted = st.form_submit_button(
+            "🔍 Compute Optimal Crop Recommendation", use_container_width=True
+        )
 
     if submitted:
-        inputs = {
+        payload = {
             "N": N, "P": P, "K": K,
             "temperature": temperature, "humidity": humidity,
             "ph": ph, "rainfall": rainfall,
         }
+        with st.spinner("Analyzing soil and climate conditions..."):
+            result = call_agrismart_api("/api/crop/predict", payload)
 
-        with st.spinner("Analyzing multi-dimensional feature space..."):
-            result = predict_crop(crop_pipe, crop_meta, inputs)
-            feature_cols = crop_meta.get("feature_cols", list(inputs.keys()))
-            fi_df = get_feature_importance(crop_pipe, feature_cols)
-            explanation = build_crop_explanation(
-                input_values=inputs,
-                crop=result["crop"],
-                confidence=result["confidence"],
-                top3=result["top3"],
-                importance_df=fi_df,
-            )
-            add_record(
-                input_values=inputs,
-                crop_predicted=result["crop"],
-                crop_confidence=result["confidence"],
-                region_note=region or None,
-            )
-            st.session_state["last_crop_prediction"] = {
-                "inputs": inputs,
-                "result": result,
-                "explanation": explanation,
-                "fi_df": fi_df,
-                "region": region,
+        if result and result.get("success"):
+            crop = str(result.get("recommended_crop", "Unknown"))
+            st.session_state["last_api_crop_prediction"] = {
+                "crop": crop, "inputs": payload,
             }
 
-    saved = st.session_state["last_crop_prediction"]
-    result = saved["result"]
-    explanation = saved["explanation"]
-    fi_df = saved["fi_df"]
-    inputs = saved["inputs"]
-    region = saved["region"]
-
-    # Prediction Hero Card
-    crop_name = result["crop"].title()
-    conf = result["confidence"]
-    conf_str = f"{conf:.1%}" if conf is not None else "N/A"
-
-    st.markdown(
-        f"""
-        <div class="prediction-hero-card">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px;">
-                <div>
-                    <div style="font-size:0.8rem; font-weight:800; color:#34d399; letter-spacing:0.08em; text-transform:uppercase;">
-                        🌟 Primary Machine Learning Recommendation
-                    </div>
-                    <div class="prediction-crop-title">{crop_name}</div>
-                    <div style="color:#cbd5e1; font-size:0.95rem; max-width:650px;">
-                        {explanation['summary']}
-                    </div>
-                </div>
-                <div style="background:rgba(16,185,129,0.2); border:1px solid rgba(16,185,129,0.4); border-radius:14px; padding:12px 20px; text-align:center;">
-                    <div style="font-size:0.75rem; font-weight:700; color:#a7f3d0; text-transform:uppercase;">Confidence Score</div>
-                    <div style="font-size:2rem; font-weight:800; color:#ffffff;">{conf_str}</div>
-                    <div style="font-size:0.7rem; color:#6ee7b7;">Ensemble Agreement</div>
-                </div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # PDF Download Action Banner
-    c_pdf1, c_pdf2 = st.columns([2.5, 1.5])
-    with c_pdf1:
+    saved = st.session_state.get("last_api_crop_prediction")
+    if saved:
         st.markdown(
-            """
-            <div style="background:rgba(15,23,42,0.5); border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:12px 16px;">
-                <div style="font-size:0.92rem; font-weight:700; color:#f8fafc;">📄 Official Field Advisory PDF Export</div>
-                <div style="font-size:0.82rem; color:#94a3b8;">Generate an executive-ready, timestamped advisory report with telemetry benchmarks and compliance stamps.</div>
+            f"""
+            <div class="prediction-hero-card">
+                <div style="font-size:0.8rem;font-weight:800;color:#34d399;"
+                     "letter-spacing:0.08em;text-transform:uppercase;">
+                    🌟 LIVE AI CROP RECOMMENDATION
+                </div>
+                <div class="prediction-crop-title">🌾 {saved['crop'].title()}</div>
+                <div style="color:#cbd5e1;font-size:0.95rem;">
+                    Recommendation generated by the AgriSmart AI backend.
+                </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-    with c_pdf2:
-        try:
-            pdf_bytes = generate_field_advisory_pdf(
-                input_values=inputs,
-                crop_predicted=result["crop"],
-                confidence=result["confidence"],
-                top3=result["top3"],
-                fertilizer_predicted="Balanced Formulation",
-                region_note=region,
-                model_name=crop_meta.get("model_name", "Random Forest Classifier"),
-                model_accuracy=crop_meta.get("best_model_metrics", {}).get("accuracy", 0.993),
-            )
-            st.download_button(
-                label="⬇️ Download PDF Field Advisory",
-                data=pdf_bytes,
-                file_name=f"AgriSmart_Advisory_{result['crop']}.pdf",
-                mime="application/pdf",
-                use_container_width=True,
-            )
-        except Exception as e:
-            st.caption(f"PDF generator notice: {e}")
+        with st.expander("View submitted soil and climate values"):
+            st.json(saved["inputs"])
 
-    st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
 
-    # Detailed Tabs
-    tab_overview, tab_alternatives, tab_importance = st.tabs([
-        "🌿 Agronomic Profile", "📊 Alternative Predictions", "🔬 Feature Attribution"
-    ])
-
-    with tab_overview:
-        crop_info = explanation.get("crop_info", {})
-        if crop_info:
-            c_a, c_b, c_c = st.columns(3)
-            with c_a:
-                st.markdown(f"**Optimal Season:** {crop_info.get('season', 'General')}")
-                st.markdown(f"**Water Requirement:** {crop_info.get('water', 'Moderate')}")
-            with c_b:
-                st.markdown(f"**Preferred Soil:** {crop_info.get('soil', 'Loamy')}")
-            with c_c:
-                st.markdown(f"**Cultivation Note:** {crop_info.get('notes', 'Ensure proper drainage.')}")
-        st.markdown("#### Soil Chemistry Analysis Against General Benchmarks")
-        for desc in explanation["nutrient_descriptions"]:
-            st.markdown(f"- {desc}")
-
-    with tab_alternatives:
-        st.markdown("#### Top 3 Candidate Crops Identified by Classifier")
-        if result["top3"]:
-            for item in result["top3"]:
-                p_val = item["probability"]
-                st.markdown(
-                    f"""
-                    <div style="margin-bottom:12px;">
-                        <div style="display:flex; justify-content:space-between; margin-bottom:4px; font-weight:600; font-size:0.92rem;">
-                            <span>🌾 {item['crop'].title()}</span>
-                            <span style="color:#34d399;">{p_val:.1%}</span>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                st.progress(p_val)
-
-    with tab_importance:
-        if fi_df is not None:
-            fig_fi = px.bar(
-                fi_df,
-                x="Importance",
-                y="Feature",
-                orientation="h",
-                color="Importance",
-                color_continuous_scale=[[0, "#065f46"], [0.5, "#10b981"], [1, "#34d399"]],
-            )
-            fig_fi.update_layout(
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                font=dict(color="#e2e8f0", family="Plus Jakarta Sans"),
-                margin=dict(l=10, r=10, t=10, b=10),
-                height=260,
-                coloraxis_showscale=False,
-                yaxis=dict(categoryorder="total ascending", gridcolor="rgba(255,255,255,0.05)"),
-                xaxis=dict(gridcolor="rgba(255,255,255,0.05)"),
-            )
-            st.plotly_chart(fig_fi, use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1257,91 +1136,86 @@ def page_fertilizer_recommendation() -> None:
     render_hero(
         badge="🧪 NUTRIENT STEWARDSHIP",
         title="Fertilizer Formulation Advisor",
-        subtitle="Independent machine learning model targeting balanced chemical amendments while preventing eutrophication and nutrient burn."
+        subtitle="Enter field conditions and nutrient readings to receive a recommendation from the live AgriSmart AI fertilizer model."
     )
 
-    fert_pipe, fert_meta = _get_fert_model()
-    if fert_pipe is None:
-        render_notice("Fertilizer model not trained. Execute <code>python scripts/train_fertilizer_model.py</code> to initialize this module.", "warning")
-        return
+    presets = st.session_state.get("fert_presets", {})
+    if presets:
+        preset_names = list(presets.keys())
+        selected_preset = st.selectbox(
+            "Load a sample scenario", preset_names, key="api_fert_preset"
+        )
+        current = presets[selected_preset]
+    else:
+        current = {
+            "Temperature": 26, "Humidity": 60, "Moisture": 40,
+            "Soil Type": "Loamy", "Crop Type": "Wheat",
+            "N": 90, "P": 40, "K": 40,
+        }
 
-    # Presets
-    st.markdown("<p style='font-size:0.82rem; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; margin-bottom:0.4rem;'>⚡ Quick Test Presets</p>", unsafe_allow_html=True)
-    p_cols = st.columns(3)
-    presets = st.session_state["fert_presets"]
-
-    if "fert_preset_values" not in st.session_state:
-        st.session_state["fert_preset_values"] = presets["Sugarcane on Black Soil"]
-
-    for idx, (name, values) in enumerate(presets.items()):
-        with p_cols[idx]:
-            st.markdown('<div class="preset-btn">', unsafe_allow_html=True)
-            if st.button(name, key=f"btn_fp_{idx}"):
-                st.session_state["fert_preset_values"] = values
-                st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
-
-    cur = st.session_state["fert_preset_values"]
-    feature_cols = fert_meta.get("feature_cols", [])
-
-    with st.form("fert_input_form"):
+    with st.form("fert_api_input_form"):
         c1, c2, c3 = st.columns(3)
-
-        inputs = {}
         with c1:
-            if "Temperature" in feature_cols:
-                inputs["Temperature"] = st.number_input("Ambient Temp [°C]", value=float(cur["Temperature"]), step=0.5)
-            if "N" in feature_cols:
-                inputs["N"] = st.number_input("Current Soil Nitrogen [N]", value=float(cur["N"]), step=1.0)
-            if "Soil Type" in feature_cols:
-                soil_opts = ["Sandy", "Loamy", "Black", "Red", "Clayey"]
-                idx_s = soil_opts.index(cur["Soil Type"]) if cur["Soil Type"] in soil_opts else 0
-                inputs["Soil Type"] = st.selectbox("Soil Texture / Type", soil_opts, index=idx_s)
-
+            temperature = st.number_input("Ambient Temperature [°C]", value=float(current.get("Temperature", 26)), step=0.5)
+            humidity = st.number_input("Humidity [%]", value=float(current.get("Humidity", 60)), step=1.0)
+            moisture = st.number_input("Soil Moisture [%]", value=float(current.get("Moisture", 40)), step=1.0)
         with c2:
-            if "Humidity" in feature_cols:
-                inputs["Humidity"] = st.number_input("Humidity [%]", value=float(cur["Humidity"]), step=1.0)
-            if "P" in feature_cols:
-                inputs["P"] = st.number_input("Current Soil Phosphorus [P]", value=float(cur["P"]), step=1.0)
-            if "Crop Type" in feature_cols:
-                crop_opts = ["Maize", "Sugarcane", "Cotton", "Tobacco", "Paddy", "Barley", "Wheat", "Millets", "Oil seeds", "Pulses", "Ground Nuts"]
-                idx_c = crop_opts.index(cur["Crop Type"]) if cur["Crop Type"] in crop_opts else 0
-                inputs["Crop Type"] = st.selectbox("Intended Crop Type", crop_opts, index=idx_c)
-
+            soil_options = ["Sandy", "Loamy", "Black", "Red", "Clayey"]
+            soil_default = current.get("Soil Type", "Loamy")
+            soil_index = soil_options.index(soil_default) if soil_default in soil_options else 1
+            soil_type = st.selectbox("Soil Type", soil_options, index=soil_index)
+            crop_options = ["Maize", "Sugarcane", "Cotton", "Tobacco", "Paddy", "Barley", "Wheat", "Millets", "Oil seeds", "Pulses", "Ground Nuts"]
+            crop_default = current.get("Crop Type", "Wheat")
+            crop_index = crop_options.index(crop_default) if crop_default in crop_options else 0
+            crop_type = st.selectbox("Crop Type", crop_options, index=crop_index)
         with c3:
-            if "Moisture" in feature_cols:
-                inputs["Moisture"] = st.number_input("Soil Moisture [%]", value=float(cur["Moisture"]), step=1.0)
-            if "K" in feature_cols:
-                inputs["K"] = st.number_input("Current Soil Potassium [K]", value=float(cur["K"]), step=1.0)
+            N = st.number_input("Nitrogen (N)", value=float(current.get("N", 90)), step=1.0)
+            P = st.number_input("Phosphorus (P)", value=float(current.get("P", 40)), step=1.0)
+            K = st.number_input("Potassium (K)", value=float(current.get("K", 40)), step=1.0)
 
-        submitted = st.form_submit_button("🔍 Compute Fertilizer Recommendation")
-
-    if not submitted:
-        return
-
-    with st.spinner("Classifying optimal fertilizer profile..."):
-        result = predict_fertilizer(fert_pipe, fert_meta, inputs)
-        explanation = build_fertilizer_explanation(inputs, result["fertilizer"], result["confidence"])
-        add_record(
-            input_values={k: inputs.get(k) for k in ["N", "P", "K"]},
-            fertilizer_predicted=result["fertilizer"],
-            fertilizer_confidence=result["confidence"],
+        submitted = st.form_submit_button(
+            "🔍 Compute Fertilizer Recommendation", use_container_width=True
         )
 
-    st.markdown(
-        f"""
-        <div class="prediction-hero-card">
-            <div style="font-size:0.8rem; font-weight:800; color:#34d399; letter-spacing:0.08em; text-transform:uppercase;">
-                🧪 Recommended Fertilizer Product
+    if submitted:
+        payload = {
+            "Temperature": temperature,
+            "Humidity": humidity,
+            "Moisture": moisture,
+            "Soil Type": soil_type,
+            "Crop Type": crop_type,
+            "N": N, "P": P, "K": K,
+        }
+        with st.spinner("Analyzing fertilizer requirements..."):
+            result = call_agrismart_api("/api/fertilizer/predict", payload)
+
+        if result and result.get("success"):
+            fertilizer = str(result.get("recommended_fertilizer", "Unknown"))
+            st.session_state["last_api_fertilizer_prediction"] = {
+                "fertilizer": fertilizer, "inputs": payload,
+            }
+
+    saved = st.session_state.get("last_api_fertilizer_prediction")
+    if saved:
+        st.markdown(
+            f"""
+            <div class="prediction-hero-card">
+                <div style="font-size:0.8rem;font-weight:800;color:#34d399;"
+                     "letter-spacing:0.08em;text-transform:uppercase;">
+                    🧪 LIVE AI FERTILIZER RECOMMENDATION
+                </div>
+                <div class="prediction-crop-title">🧪 {saved['fertilizer']}</div>
+                <div style="color:#cbd5e1;font-size:0.95rem;">
+                    Recommendation generated by the AgriSmart AI backend.
+                </div>
             </div>
-            <div class="prediction-crop-title">{result['fertilizer']}</div>
-            <div style="color:#cbd5e1; font-size:0.95rem; margin-top:0.3rem;">
-                {explanation['summary']}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
+        with st.expander("View submitted field values"):
+            st.json(saved["inputs"])
+
+
 
 
 # ---------------------------------------------------------------------------
