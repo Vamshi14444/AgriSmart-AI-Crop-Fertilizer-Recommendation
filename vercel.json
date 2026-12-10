@@ -12,10 +12,5 @@
       "src": "/(.*)",
       "dest": "api/index.py"
     }
-  ],
-  "functions": {
-    "api/**/*.py": {
-      "excludeFiles": "{.streamlit/**,app.py,artifacts/**,datasets/**,scripts/**,src/**,tests/**,conftest.py,*.ipynb}"
-    }
-  }
+  ]
 }
