@@ -1,0 +1,13 @@
+
+.streamlit/
+app.py
+conftest.py
+tests/
+scripts/
+datasets/
+README.md
+*.ipynb
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
